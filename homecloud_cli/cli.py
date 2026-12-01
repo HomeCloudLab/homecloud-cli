@@ -90,6 +90,19 @@ from homecloud_cli.tasks_cmd import register_tasks_commands  # noqa: E402
 
 register_tasks_commands(tasks_app)
 
+# Identity / IAM command groups (own modules; registered here to keep cli.py edits minimal).
+from homecloud_cli.access_keys_cmd import register_access_keys_commands  # noqa: E402
+from homecloud_cli.iam_cmd import register_iam_commands  # noqa: E402
+from homecloud_cli.me_cmd import register_me_commands  # noqa: E402
+from homecloud_cli.ops_cmd import register_ops_commands  # noqa: E402
+from homecloud_cli.users_cmd import register_users_commands  # noqa: E402
+
+register_me_commands(app)
+register_access_keys_commands(app)
+register_iam_commands(app)
+register_users_commands(app)
+register_ops_commands(app)
+
 
 def _profile_option(profile: Optional[str]) -> str | None:
     return profile
@@ -100,6 +113,7 @@ def _client(
     *,
     mfa_code: Optional[str] = None,
     interactive_mfa: bool = True,
+    allow_missing_profile: bool = False,
 ) -> HomeCloudClient:
     from homecloud_sdk import HomeCloudClient
 
@@ -114,6 +128,7 @@ def _client(
         interactive_mfa=interactive_mfa,
         mfa_prompt=lambda msg: typer.prompt(msg),
         mfa_choose_method=_choose_mfa if interactive_mfa else None,
+        allow_missing_profile=allow_missing_profile,
     )
 
 
@@ -465,22 +480,27 @@ def main_callback(
     ] = False,
     profile: Annotated[
         Optional[str],
-        typer.Option("--profile", "-p", help="Credentials profile name"),
+        typer.Option(
+            "--profile",
+            "-p",
+            help=(
+                "Credentials profile name. When set, HOMECLOUD_ACCESS_KEY_ID/"
+                "HC_ACCESS_KEY_ID env keys are ignored."
+            ),
+        ),
     ] = None,
     access_key_id: Annotated[
         Optional[str],
         typer.Option(
             "--access-key-id",
-            envvar="HOMECLOUD_ACCESS_KEY_ID",
-            help="Access Key ID (overrides saved profile)",
+            help="Access Key ID (explicit flag; overrides --profile and env keys)",
         ),
     ] = None,
     secret_access_key: Annotated[
         Optional[str],
         typer.Option(
             "--secret-access-key",
-            envvar="HOMECLOUD_SECRET_ACCESS_KEY",
-            help="Secret Access Key (overrides saved profile)",
+            help="Secret Access Key (explicit flag; overrides --profile and env keys)",
         ),
     ] = None,
     apex: Annotated[
@@ -494,12 +514,15 @@ def main_callback(
 ) -> None:
     import os
 
+    from homecloud_core.env import set_cli_credentials
+
+    # Credential precedence (see homecloud_core.credential_resolution):
+    #   explicit flags > --profile / HOMECLOUD_PROFILE > env access keys > default profile.
+    # Flags are kept in-process (not in os.environ) so an env var never looks like a flag.
+    # Always (re)set so state cannot leak between in-process invocations.
+    set_cli_credentials(access_key_id, secret_access_key)
     if profile:
         os.environ["HOMECLOUD_PROFILE"] = profile
-    if access_key_id is not None:
-        os.environ["HOMECLOUD_ACCESS_KEY_ID"] = access_key_id
-    if secret_access_key is not None:
-        os.environ["HOMECLOUD_SECRET_ACCESS_KEY"] = secret_access_key
     if apex is not None:
         os.environ["HOMECLOUD_APEX"] = apex
 
@@ -508,11 +531,20 @@ def main_callback(
 def configure_wizard(
     ctx: typer.Context,
     profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    set_default: Annotated[
+        bool,
+        typer.Option(
+            "--set-default",
+            help="Make this profile the default (otherwise only if no default exists yet)",
+        ),
+    ] = False,
 ) -> None:
     if ctx.invoked_subcommand is not None:
         return
 
-    profile_name = profile or DEFAULT_PROFILE
+    from homecloud_core.env import env_profile
+
+    profile_name = profile or env_profile() or DEFAULT_PROFILE
     typer.echo(f"Configuring profile: {profile_name}")
 
     access_key_id = typer.prompt("Access Key ID")
@@ -520,25 +552,61 @@ def configure_wizard(
 
     from homecloud_sdk import HomeCloudClient
 
-    client = HomeCloudClient(profile=profile_name)
+    make_default = _should_make_default(set_default)
+    # The profile is being created/updated here, so it may not exist yet.
+    client = HomeCloudClient(profile=profile_name, allow_missing_profile=True)
     client.configure(
         access_key_id=access_key_id,
         secret_access_key=secret_access_key,
+        make_default=make_default,
     )
     typer.echo("Configuration saved.")
+    _echo_default_profile(profile_name, made_default=make_default)
+
+
+def _should_make_default(set_default: bool) -> bool:
+    """Only (re)assign the default profile if asked or none exists yet."""
+    from homecloud_core.config import current_default_profile
+
+    return set_default or current_default_profile() is None
+
+
+def _echo_default_profile(profile_name: str, *, made_default: bool) -> None:
+    from homecloud_core.config import current_default_profile
+
+    default = current_default_profile() or profile_name
+    if made_default:
+        typer.echo(f"Default profile: {default}")
+    else:
+        typer.echo(
+            f"Default profile: {default} (unchanged). "
+            f"To make '{profile_name}' the default: homecloud configure --profile "
+            f"{profile_name} --set-default"
+        )
 
 
 @configure_app.command("import")
 def configure_import(
     file: Annotated[Path, typer.Argument(help="Credentials JSON from Console")],
     profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    set_default: Annotated[
+        bool,
+        typer.Option(
+            "--set-default",
+            help="Make this profile the default (otherwise only if no default exists yet)",
+        ),
+    ] = False,
 ) -> None:
+    from homecloud_core.env import env_profile
     from homecloud_sdk import HomeCloudClient
 
     raw = json.loads(file.read_text(encoding="utf-8"))
-    client = HomeCloudClient(profile=profile or DEFAULT_PROFILE)
-    client.import_credentials(raw)
+    profile_name = profile or env_profile() or DEFAULT_PROFILE
+    make_default = _should_make_default(set_default)
+    client = HomeCloudClient(profile=profile_name, allow_missing_profile=True)
+    client.import_credentials(raw, make_default=make_default)
     typer.echo("Credentials imported.")
+    _echo_default_profile(profile_name, made_default=make_default)
 
 
 @config_app.callback(invoke_without_command=True)
@@ -592,7 +660,8 @@ def login(
     from homecloud_core.mfa import PreferBrowserLogin
 
     try:
-        client = _client(profile, mfa_code=mfa_code)
+        # Login may target a profile that has no Access Key yet (JWT-only profile).
+        client = _client(profile, mfa_code=mfa_code, allow_missing_profile=True)
         use_browser = browser
 
         # Interactive: arrow-key choose terminal vs browser (unless flags already decided).
@@ -843,6 +912,104 @@ def queues_get(
     emit(result, output_format=_output_option(output))
 
 
+def _confirm_destructive(prompt: str, yes: bool) -> None:
+    """Require ``--yes`` or an interactive confirmation; otherwise exit 1."""
+    if yes:
+        return
+    if not typer.confirm(prompt, default=False):
+        typer.echo("Cancelled.")
+        raise typer.Exit(code=1)
+
+
+@queues_app.command("create")
+def queues_create(
+    queue_name: Annotated[str, typer.Argument(help="Queue name")],
+    max_message_size: Annotated[
+        Optional[int],
+        typer.Option("--max-message-size", min=1024, max=2_621_440, help="Max message size in bytes"),
+    ] = None,
+    visibility_timeout: Annotated[
+        Optional[int],
+        typer.Option("--visibility-timeout", min=1, max=43_200, help="Visibility timeout (seconds)"),
+    ] = None,
+    max_receive_count: Annotated[
+        Optional[int],
+        typer.Option("--max-receive-count", min=0, max=1000, help="Receives before DLQ (0 = off)"),
+    ] = None,
+    message_retention: Annotated[
+        Optional[int],
+        typer.Option("--message-retention", min=60, max=1_209_600, help="Message retention (seconds)"),
+    ] = None,
+    project_id: Annotated[Optional[str], typer.Option("--project-id", help="Project UUID")] = None,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option(help="Output format")] = "json",
+) -> None:
+    """Create a queue (requires resources.create)."""
+    try:
+        result = _client(profile).queues.create(
+            queue_name,
+            max_message_size=max_message_size,
+            visibility_timeout_seconds=visibility_timeout,
+            max_receive_count=max_receive_count,
+            message_retention_seconds=message_retention,
+            project_id=project_id,
+        )
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(result, output_format=_output_option(output))
+
+
+@queues_app.command("update")
+def queues_update(
+    queue_name: Annotated[str, typer.Argument(help="Queue name")],
+    max_message_size: Annotated[
+        Optional[int],
+        typer.Option("--max-message-size", min=1024, max=2_621_440, help="Max message size in bytes"),
+    ] = None,
+    visibility_timeout: Annotated[
+        Optional[int],
+        typer.Option("--visibility-timeout", min=1, max=43_200, help="Visibility timeout (seconds)"),
+    ] = None,
+    max_receive_count: Annotated[
+        Optional[int],
+        typer.Option("--max-receive-count", min=0, max=1000, help="Receives before DLQ (0 = off)"),
+    ] = None,
+    message_retention: Annotated[
+        Optional[int],
+        typer.Option("--message-retention", min=60, max=1_209_600, help="Message retention (seconds)"),
+    ] = None,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option(help="Output format")] = "json",
+) -> None:
+    """Update queue attributes (requires resources.update; pass at least one option)."""
+    try:
+        result = _client(profile).queues.update(
+            queue_name,
+            max_message_size=max_message_size,
+            visibility_timeout_seconds=visibility_timeout,
+            max_receive_count=max_receive_count,
+            message_retention_seconds=message_retention,
+        )
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(result, output_format=_output_option(output))
+
+
+@queues_app.command("delete")
+def queues_delete(
+    queue_name: Annotated[str, typer.Argument(help="Queue name")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not prompt for confirmation")] = False,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+) -> None:
+    """Delete a queue and its messages (requires resources.delete)."""
+    _confirm_destructive(f"Delete queue {queue_name!r}? This cannot be undone.", yes)
+    try:
+        _client(profile).queues.delete(queue_name)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    typer.echo(f"Deleted queue {queue_name}")
+
+
 @mq_app.command("send")
 def mq_send(
     queue_name: Annotated[str, typer.Argument(help="Queue name")],
@@ -1050,6 +1217,52 @@ def _parse_secret_pairs(pairs: list[str]) -> dict[str, str]:
             raise HomeCloudError(f"empty key in: {pair!r}")
         values[key] = pair[eq + 1 :]
     return values
+
+
+@secrets_app.command("list")
+def secrets_list(
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="table|json|yaml")] = "table",
+) -> None:
+    """List secrets metadata (no values; requires secrets.read)."""
+    try:
+        items = _client(profile).secrets.list()
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(
+        items,
+        output_format=_output_option(output),
+        columns=["name", "status", "version", "description", "updated_at"],
+    )
+
+
+@secrets_app.command("describe")
+def secrets_describe(
+    name: Annotated[str, typer.Argument(help="Secret name")],
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="json|table|yaml")] = "json",
+) -> None:
+    """Show secret metadata: version, key names, size (no values; requires secrets.read)."""
+    try:
+        result = _client(profile).secrets.get_metadata(name)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(result, output_format=_output_option(output))
+
+
+@secrets_app.command("delete")
+def secrets_delete(
+    name: Annotated[str, typer.Argument(help="Secret name")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not prompt for confirmation")] = False,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+) -> None:
+    """Delete a secret and all its values (requires secrets.delete)."""
+    _confirm_destructive(f"Delete secret {name!r}? This cannot be undone.", yes)
+    try:
+        _client(profile).secrets.delete(name)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    typer.echo(f"Deleted secret {name}")
 
 
 @secrets_app.command("create")
@@ -1627,6 +1840,41 @@ def fn_list(
         _handle_error(exc)
 
 
+@fn_app.command("get")
+def fn_get(
+    name: Annotated[str, typer.Argument(help="Function name")],
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="json|table|yaml")] = "json",
+) -> None:
+    """Show function details (runtime, handler, limits, latest version; requires function.read)."""
+    try:
+        emit(_client(profile).functions.get(name), output_format=_output_option(output))
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+
+
+fn_versions_app = typer.Typer(help="Function versions")
+fn_app.add_typer(fn_versions_app, name="versions")
+
+
+@fn_versions_app.command("list")
+def fn_versions_list(
+    name: Annotated[str, typer.Argument(help="Function name")],
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="table|json|yaml")] = "table",
+) -> None:
+    """List deployed versions of a function (requires function.read)."""
+    try:
+        items = _client(profile).functions.list_versions(name)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(
+        items,
+        output_format=_output_option(output),
+        columns=["version_number", "id", "runtime", "handler", "lifecycle_state", "is_latest", "created_at"],
+    )
+
+
 @fn_app.command("invoke")
 def fn_invoke(
     name: Annotated[str, typer.Argument(help="Function name")],
@@ -1977,24 +2225,39 @@ def ir_login(
 
 @ir_app.command("repo")
 def ir_repo(
-    action: Annotated[str, typer.Argument(help="list | create")],
+    action: Annotated[str, typer.Argument(help="list | create | get | delete")],
     name: Annotated[Optional[str], typer.Argument()] = None,
     profile: Annotated[Optional[str], typer.Option("--profile", "-p")] = None,
     output: Annotated[str, typer.Option("--output", "-o", help="json|table|yaml")] = "table",
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Do not prompt for confirmation (delete)"),
+    ] = False,
 ) -> None:
-    """Manage IR repositories (console JWT)."""
+    """Manage IR repositories (Access Key SigV1 or console JWT)."""
+    if action not in {"list", "create", "get", "delete"}:
+        raise typer.BadParameter("action must be list, create, get, or delete")
+    if action != "list" and not name:
+        raise typer.BadParameter(f"name required for {action}")
+    if action == "delete":
+        _confirm_destructive(f"Delete IR repository {name!r} and all its images?", yes)
     client = _client(profile)
-    if action == "list":
-        data = client.ir.list()
-        emit(data.get("items", data), output_format=_output_option(output), columns=["name", "status", "zot_namespace"])
-        return
-    if action == "create":
-        if not name:
-            raise typer.BadParameter("name required for create")
-        data = client.ir.create(name)
-        emit(data, output_format=_output_option(output))
-        return
-    raise typer.BadParameter("action must be list or create")
+    try:
+        if action == "list":
+            data = client.ir.list()
+            emit(data.get("items", data), output_format=_output_option(output), columns=["name", "status", "zot_namespace"])
+            return
+        if action == "create":
+            data = client.ir.create(name)
+            emit(data, output_format=_output_option(output))
+            return
+        if action == "get":
+            emit(client.ir.get(name), output_format=_output_option(output))
+            return
+        client.ir.delete(name)
+        typer.echo(f"Deleted repository {name}")
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
 
 
 @ir_app.command("usage")
@@ -2005,6 +2268,75 @@ def ir_usage(
     """Show IR quota usage."""
     client = _client(profile)
     emit(client.ir.usage(), output_format=_output_option(output))
+
+
+ir_tags_app = typer.Typer(help="Image tags in an IR repository")
+ir_lifecycle_app = typer.Typer(help="Repository lifecycle (retention) policy")
+ir_app.add_typer(ir_tags_app, name="tags")
+ir_app.add_typer(ir_lifecycle_app, name="lifecycle")
+
+
+@ir_tags_app.command("list")
+def ir_tags_list(
+    repo: Annotated[str, typer.Argument(help="Repository name")],
+    profile: Annotated[Optional[str], typer.Option("--profile", "-p")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="table|json|yaml")] = "table",
+) -> None:
+    """List pushed tags and digests (requires resources.read)."""
+    try:
+        data = _client(profile).ir.list_tags(repo)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(
+        data.get("items", data) if isinstance(data, dict) else data,
+        output_format=_output_option(output),
+        columns=["tag", "digest", "size_bytes", "image_ref"],
+    )
+
+
+@ir_lifecycle_app.command("get")
+def ir_lifecycle_get(
+    repo: Annotated[str, typer.Argument(help="Repository name")],
+    profile: Annotated[Optional[str], typer.Option("--profile", "-p")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="json|table|yaml")] = "json",
+) -> None:
+    """Show keep_last / protected_tags for a repository."""
+    try:
+        data = _client(profile).ir.get_lifecycle(repo)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(data, output_format=_output_option(output))
+
+
+@ir_lifecycle_app.command("put")
+def ir_lifecycle_put(
+    repo: Annotated[str, typer.Argument(help="Repository name")],
+    keep_last: Annotated[
+        Optional[int],
+        typer.Option("--keep-last", min=0, max=10_000, help="Keep the newest N tags (0 = unlimited)"),
+    ] = None,
+    protect_tag: Annotated[
+        Optional[list[str]],
+        typer.Option("--protect-tag", help="Tag never pruned (repeatable)"),
+    ] = None,
+    clear_protected: Annotated[
+        bool,
+        typer.Option("--clear-protected", help="Remove all protected tags"),
+    ] = False,
+    profile: Annotated[Optional[str], typer.Option("--profile", "-p")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="json|table|yaml")] = "json",
+) -> None:
+    """Update lifecycle policy (requires resources.update)."""
+    try:
+        if protect_tag and clear_protected:
+            raise HomeCloudError("pass either --protect-tag or --clear-protected, not both")
+        protected: list[str] | None = [] if clear_protected else (list(protect_tag) if protect_tag else None)
+        if keep_last is None and protected is None:
+            raise HomeCloudError("pass --keep-last, --protect-tag, and/or --clear-protected")
+        data = _client(profile).ir.put_lifecycle(repo, keep_last=keep_last, protected_tags=protected)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(data, output_format=_output_option(output))
 
 
 @mail_app.command("mailboxes")
@@ -2633,6 +2965,82 @@ def diagrams_patch(
         _handle_error(HomeCloudError(f"invalid JSON in --document-file: {exc}"))
     except (HomeCloudError, FileNotFoundError, ValueError) as exc:
         _handle_error(exc)
+
+
+@diagrams_app.command("delete")
+def diagrams_delete(
+    diagram_id: Annotated[str, typer.Argument(help="Diagram id")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not prompt for confirmation")] = False,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+) -> None:
+    """Delete a diagram (requires diagrams.delete)."""
+    _confirm_destructive(f"Delete diagram {diagram_id!r}? This cannot be undone.", yes)
+    try:
+        _client(profile).diagrams.delete(diagram_id)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    typer.echo(f"Deleted diagram {diagram_id}")
+
+
+diagrams_shares_app = typer.Typer(help="Public share links for a diagram")
+diagrams_app.add_typer(diagrams_shares_app, name="shares")
+
+
+@diagrams_shares_app.command("list")
+def diagrams_shares_list(
+    diagram_id: Annotated[str, typer.Argument(help="Diagram id")],
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option("--output", "-o", help="table|json|yaml")] = "table",
+) -> None:
+    """List share links (requires diagrams.read)."""
+    try:
+        items = _client(profile).diagrams.list_shares(diagram_id)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(
+        items,
+        output_format=_output_option(output),
+        columns=["id", "label", "expires_at", "revoked_at", "created_at"],
+    )
+
+
+@diagrams_shares_app.command("create")
+def diagrams_shares_create(
+    diagram_id: Annotated[str, typer.Argument(help="Diagram id")],
+    expires_in: Annotated[
+        str,
+        typer.Option("--expires-in", help="never | 7d | 30d"),
+    ] = "never",
+    label: Annotated[Optional[str], typer.Option("--label", help="Optional label")] = None,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+    output: Annotated[str, typer.Option("--output", "-o")] = "json",
+) -> None:
+    """Create a public share link (requires diagrams.update)."""
+    try:
+        if expires_in not in {"never", "7d", "30d"}:
+            raise HomeCloudError("--expires-in must be never, 7d, or 30d")
+        result = _client(profile).diagrams.create_share(
+            diagram_id, expires_in=expires_in, label=label
+        )
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    emit(result, output_format=_output_option(output))
+
+
+@diagrams_shares_app.command("revoke")
+def diagrams_shares_revoke(
+    diagram_id: Annotated[str, typer.Argument(help="Diagram id")],
+    share_id: Annotated[str, typer.Argument(help="Share id")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not prompt for confirmation")] = False,
+    profile: Annotated[Optional[str], typer.Option(help="Profile name")] = None,
+) -> None:
+    """Revoke a share link (requires diagrams.update)."""
+    _confirm_destructive(f"Revoke share {share_id!r}? The public link stops working.", yes)
+    try:
+        _client(profile).diagrams.revoke_share(diagram_id, share_id)
+    except (HomeCloudError, FileNotFoundError, ValueError) as exc:
+        _handle_error(exc)
+    typer.echo(f"Revoked share {share_id}")
 
 
 def _ensure_utf8_stdio() -> None:
