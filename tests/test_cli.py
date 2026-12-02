@@ -173,6 +173,37 @@ def test_cli_no_args_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ei.value.code == 0
 
 
+def test_main_propagates_nonzero_exit_from_handled_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``_handle_error`` raises typer.Exit(1); with standalone_mode=False Click
+    returns the code, so ``main()`` must turn it into a real process exit status."""
+    from homecloud_cli import cli
+    from homecloud_core.errors import HomeCloudError
+
+    class _BoomClient:
+        @property
+        def so(self):
+            raise HomeCloudError("Bucket not found")
+
+    monkeypatch.setattr(cli, "_client", lambda *a, **k: _BoomClient())
+    monkeypatch.setattr(sys, "argv", ["homecloud", "so", "ls", "nope"])
+    monkeypatch.setenv("HOMECLOUD_NO_AUTO_INSTALL", "1")
+    with pytest.raises(SystemExit) as ei:
+        cli.main()
+    assert ei.value.code == 1
+    assert "Bucket not found" in capsys.readouterr().err
+
+
+def test_main_exit_zero_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    from homecloud_cli import cli
+
+    monkeypatch.setattr(sys, "argv", ["homecloud", "--version"])
+    monkeypatch.setenv("HOMECLOUD_NO_AUTO_INSTALL", "1")
+    # Success path returns normally (process exit status 0) — must not raise.
+    cli.main()
+
+
 def test_cli_no_args_from_terminal_does_not_auto_install(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

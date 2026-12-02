@@ -3065,7 +3065,13 @@ def main() -> None:
             return
         # standalone_mode=False: Click/Typer re-raise instead of printing their own
         # stacks; we format everything in ``_exit_with_error``.
-        app(standalone_mode=False)
+        #
+        # In this mode Click *returns* the exit code of ``typer.Exit(code=N)``
+        # (raised by ``_handle_error``) instead of calling ``sys.exit``. Propagate it,
+        # otherwise every handled failure would end the process with status 0.
+        rv = app(standalone_mode=False)
+        if isinstance(rv, int) and not isinstance(rv, bool) and rv != 0:
+            raise SystemExit(rv)
     except GeneratorExit:
         raise
     except BaseException as exc:
